@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE, REFERER, USER_AGENT};
 use reqwest::Client;
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,6 +13,56 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
 const CHUNK_USER_AGENT: &str = "netdisk;P2SP;2.2.60.2";
+const MAX_PART_ATTEMPTS: usize = 5;
+const MAX_STREAM_ATTEMPTS: usize = 4;
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut deepest: Option<String> = None;
+    let mut source = err.source();
+    while let Some(s) = source {
+        let msg = s.to_string();
+        if !msg.is_empty() {
+            deepest = Some(msg);
+        }
+        source = s.source();
+    }
+    match deepest {
+        Some(cause) => format!("{} ({})", err, cause),
+        None => err.to_string(),
+    }
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    let ms = 500u64.saturating_mul(1u64 << attempt.min(3));
+    Duration::from_millis(ms.min(4000))
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    let code = status.as_u16();
+    code == 408 || code == 429 || code >= 500
+}
+
+fn apply_download_headers(
+    mut req: reqwest::RequestBuilder,
+    custom_headers: &[(String, String)],
+    referer: Option<&str>,
+    user_agent: &str,
+    send_cookie: bool,
+) -> reqwest::RequestBuilder {
+    req = req.header(USER_AGENT, user_agent);
+    if let Some(r) = referer {
+        req = req.header(REFERER, r);
+    }
+    for (k, v) in custom_headers {
+        if !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("user-agent") {
+            if !send_cookie && k.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            req = req.header(k, v);
+        }
+    }
+    req
+}
 
 #[derive(Clone)]
 pub struct DownloadTask {
@@ -40,6 +91,8 @@ impl DownloadManager {
     pub fn new() -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(45))
+            .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Duration::from_secs(15))
             .user_agent(CHUNK_USER_AGENT)
             .referer(true)
@@ -55,11 +108,16 @@ impl DownloadManager {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
             .join("Teralace");
 
+        #[cfg(target_os = "android")]
+        let default_max_conn = 4;
+        #[cfg(not(target_os = "android"))]
+        let default_max_conn = 8;
+
         Self {
             client,
             tasks: Arc::new(RwLock::new(HashMap::new())),
             default_download_dir: Arc::new(RwLock::new(default_dir)),
-            max_connections: Arc::new(RwLock::new(8)),
+            max_connections: Arc::new(RwLock::new(default_max_conn)),
         }
     }
 
@@ -429,9 +487,20 @@ impl DownloadManager {
             }
         });
 
-        // 2. Execute Download: Multi-chunk with parts merging or single stream
+        // 2. Execute Download: Multi-chunk with parts merging, falling back to single stream on persistent range failure
         let download_result = if supports_range && total_size > 2 * 1024 * 1024 {
-            Self::download_chunked_parts(&client, &task, &effective_url, total_size, max_conn, chosen_referer.as_deref()).await
+            match Self::download_chunked_parts(&client, &task, &effective_url, total_size, max_conn, chosen_referer.as_deref()).await {
+                Ok(()) => Ok(()),
+                Err(chunk_err) if !task.cancel_flag.load(Ordering::Relaxed) => {
+                    log::warn!(
+                        "[Downloader] Chunked download failed for '{}': {}. Falling back to single-stream download...",
+                        task.filename, chunk_err
+                    );
+                    task.downloaded.store(0, Ordering::Relaxed);
+                    Self::download_single_stream(&client, &task, &effective_url, chosen_referer.as_deref()).await
+                }
+                Err(e) => Err(e),
+            }
         } else {
             Self::download_single_stream(&client, &task, &effective_url, chosen_referer.as_deref()).await
         };
@@ -454,6 +523,31 @@ impl DownloadManager {
         }
     }
 
+    async fn format_http_error(resp: reqwest::Response) -> String {
+        let status = resp.status();
+        let body_preview = resp.text().await.unwrap_or_default();
+        log::warn!("[downloader] Request failed with HTTP {}: {}", status, body_preview);
+        if body_preview.contains("31045") || body_preview.contains("user not exists") {
+            "HTTP 403 Forbidden: user not exists (TeraBox session cookie 'ndus' required)".to_string()
+        } else if body_preview.contains("400310") || body_preview.contains("need verify_v2") {
+            "HTTP 403 Forbidden: verification required (TeraBox session cookie 'ndus' required)".to_string()
+        } else if status.as_u16() == 403 {
+            "HTTP 403 Forbidden: Access denied by TeraBox CDN".to_string()
+        } else {
+            format!("Server returned HTTP {}", status)
+        }
+    }
+
+    async fn wait_if_paused(task: &DownloadTask) -> bool {
+        while task.pause_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if task.cancel_flag.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        task.cancel_flag.load(Ordering::Relaxed)
+    }
+
     /// Parallel chunk downloading with separate part files & final assembly
     async fn download_chunked_parts(
         client: &Client,
@@ -463,7 +557,8 @@ impl DownloadManager {
         max_conn: usize,
         referer: Option<&str>,
     ) -> Result<(), String> {
-        let chunk_count = max_conn.clamp(2, 16);
+        let size_cap = if total_size < 16 * 1024 * 1024 { 4 } else { 16 };
+        let chunk_count = max_conn.min(size_cap).clamp(2, 16);
         let chunk_size = total_size / (chunk_count as u64);
         let mut handles = Vec::new();
         let mut part_paths = Vec::new();
@@ -489,15 +584,22 @@ impl DownloadManager {
             }));
         }
 
-        // Wait for all parts to complete
-        for handle in handles {
-            match handle.await {
+        // Wait for all parts to complete; abort remaining workers on first unrecoverable error
+        for idx in 0..handles.len() {
+            let res = (&mut handles[idx]).await;
+            match res {
                 Ok(Ok(_)) => (),
                 Ok(Err(e)) => {
+                    for h in handles.iter().skip(idx + 1) {
+                        h.abort();
+                    }
                     Self::cleanup_parts(&part_paths).await;
                     return Err(e);
                 }
                 Err(join_err) => {
+                    for h in handles.iter().skip(idx + 1) {
+                        h.abort();
+                    }
                     Self::cleanup_parts(&part_paths).await;
                     return Err(format!("Chunk worker error: {}", join_err));
                 }
@@ -536,6 +638,66 @@ impl DownloadManager {
         Ok(())
     }
 
+    async fn send_with_403_fallback(
+        client: &Client,
+        task: &DownloadTask,
+        effective_url: &str,
+        referer: Option<&str>,
+        range_header: Option<&str>,
+        require_partial: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let is_cdn_redirect =
+            effective_url != task.url && (effective_url.contains("pkey=") || effective_url.contains("sign="));
+        let mut req = client.get(effective_url);
+        if let Some(rv) = range_header {
+            req = req.header(RANGE, rv);
+        }
+        req = apply_download_headers(req, &task.headers, referer, CHUNK_USER_AGENT, !is_cdn_redirect);
+
+        let mut resp = req.send().await?;
+
+        if resp.status().as_u16() == 403 {
+            let candidates = Self::get_candidate_referers(effective_url, &task.headers);
+            let uas = [
+                CHUNK_USER_AGENT,
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
+                "netdisk;1.0",
+            ];
+            let cookie_modes = [true, false];
+
+            'retry_403: for with_cookie in cookie_modes {
+                for ua in &uas {
+                    for ref_opt in &candidates {
+                        let mut retry_req = client.get(effective_url);
+                        if let Some(rv) = range_header {
+                            retry_req = retry_req.header(RANGE, rv);
+                        }
+                        retry_req = apply_download_headers(
+                            retry_req,
+                            &task.headers,
+                            ref_opt.as_deref(),
+                            *ua,
+                            with_cookie,
+                        );
+                        if let Ok(retry_resp) = retry_req.send().await {
+                            let ok = if require_partial {
+                                retry_resp.status().as_u16() == 206
+                            } else {
+                                retry_resp.status().is_success()
+                            };
+                            if ok {
+                                resp = retry_resp;
+                                break 'retry_403;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(resp)
+    }
+
     async fn download_part(
         client: Client,
         task: DownloadTask,
@@ -545,224 +707,262 @@ impl DownloadManager {
         end: u64,
         referer: Option<&str>,
     ) -> Result<(), String> {
-        let is_cdn_redirect = effective_url != task.url && (effective_url.contains("pkey=") || effective_url.contains("sign="));
-        let range_val = format!("bytes={}-{}", start, end);
-        let mut req = client
-            .get(&effective_url)
-            .header(RANGE, range_val.clone())
-            .header(USER_AGENT, CHUNK_USER_AGENT);
-        if let Some(r) = referer {
-            req = req.header(REFERER, r);
-        }
-        for (k, v) in &task.headers {
-            if !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("user-agent") {
-                if is_cdn_redirect && k.eq_ignore_ascii_case("cookie") {
-                    continue;
-                }
-                req = req.header(k, v);
+        let expected_len = end.saturating_sub(start).saturating_add(1);
+        let mut bytes_written: u64 = 0;
+
+        for attempt in 0..MAX_PART_ATTEMPTS {
+            if Self::wait_if_paused(&task).await {
+                return Ok(());
             }
-        }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Range request failed: {}", e))?;
-
-        if resp.status().as_u16() == 403 {
-            let candidates = Self::get_candidate_referers(&effective_url, &task.headers);
-            let uas = [
-                CHUNK_USER_AGENT,
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
-                "netdisk;1.0",
-            ];
-            let cookie_modes = [true, false];
-
-            'part_retry: for with_cookie in cookie_modes {
-                for ua in &uas {
-                    for ref_opt in &candidates {
-                        let mut retry_req = client
-                            .get(&effective_url)
-                            .header(RANGE, range_val.clone())
-                            .header(USER_AGENT, *ua);
-                        if let Some(ref r) = ref_opt {
-                            retry_req = retry_req.header(REFERER, r);
-                        }
-                        for (k, v) in &task.headers {
-                            if !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("user-agent") {
-                                if !with_cookie && k.eq_ignore_ascii_case("cookie") {
-                                    continue;
-                                }
-                                retry_req = retry_req.header(k, v);
-                            }
-                        }
-                        if let Ok(retry_resp) = retry_req.send().await {
-                            if retry_resp.status().is_success() {
-                                resp = retry_resp;
-                                break 'part_retry;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
-            log::warn!("[downloader] Part request failed with HTTP {}: {}", status, body_preview);
-            if body_preview.contains("31045") || body_preview.contains("user not exists") {
-                return Err("HTTP 403 Forbidden: user not exists (TeraBox session cookie 'ndus' required)".to_string());
-            } else if body_preview.contains("400310") || body_preview.contains("need verify_v2") {
-                return Err("HTTP 403 Forbidden: verification required (TeraBox session cookie 'ndus' required)".to_string());
-            } else if status.as_u16() == 403 {
-                return Err("HTTP 403 Forbidden: Access denied by TeraBox CDN".to_string());
-            } else {
-                return Err(format!("Server returned HTTP {}", status));
-            }
-        }
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await
-            .map_err(|e| format!("Failed to open part file: {}", e))?;
-
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            if task.cancel_flag.load(Ordering::Relaxed) {
+            if bytes_written >= expected_len {
                 return Ok(());
             }
 
-            while task.pause_flag.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if task.cancel_flag.load(Ordering::Relaxed) {
+            let current_start = start + bytes_written;
+            let range_val = format!("bytes={}-{}", current_start, end);
+
+            let resp = match Self::send_with_403_fallback(
+                &client,
+                &task,
+                &effective_url,
+                referer,
+                Some(&range_val),
+                true,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format_reqwest_error(&e);
+                    if attempt + 1 < MAX_PART_ATTEMPTS {
+                        let delay = retry_backoff(attempt);
+                        log::warn!(
+                            "[downloader] Range request failed for '{}' (attempt {}/{}, offset {}): {}. Retrying in {:?}...",
+                            task.filename, attempt + 1, MAX_PART_ATTEMPTS, current_start, msg, delay
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(format!("Range request failed: {}", msg));
+                }
+            };
+
+            let status = resp.status();
+            if status.as_u16() != 206 {
+                if is_transient_status(status) && attempt + 1 < MAX_PART_ATTEMPTS {
+                    let delay = retry_backoff(attempt);
+                    log::warn!(
+                        "[downloader] Transient HTTP {} for '{}' part (attempt {}/{}). Retrying in {:?}...",
+                        status, task.filename, attempt + 1, MAX_PART_ATTEMPTS, delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                if !status.is_success() {
+                    return Err(Self::format_http_error(resp).await);
+                }
+                return Err(format!(
+                    "Range request returned HTTP {} instead of 206 Partial Content",
+                    status
+                ));
+            }
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(bytes_written > 0)
+                .truncate(bytes_written == 0)
+                .open(&part_path)
+                .await
+                .map_err(|e| format!("Failed to open part file: {}", e))?;
+
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if Self::wait_if_paused(&task).await {
                     return Ok(());
+                }
+
+                match chunk_res {
+                    Ok(chunk) => {
+                        let remaining = expected_len.saturating_sub(bytes_written) as usize;
+                        let slice = if chunk.len() > remaining {
+                            &chunk[..remaining]
+                        } else {
+                            &chunk[..]
+                        };
+                        if !slice.is_empty() {
+                            file.write_all(slice)
+                                .await
+                                .map_err(|e| format!("Write error: {}", e))?;
+                            let n = slice.len() as u64;
+                            bytes_written += n;
+                            task.downloaded.fetch_add(n, Ordering::Relaxed);
+                        }
+                        if bytes_written >= expected_len {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(format_reqwest_error(&e));
+                        break;
+                    }
                 }
             }
 
-            let chunk = chunk_res.map_err(|e| format!("Read error: {}", e))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Write error: {}", e))?;
+            file.flush().await.map_err(|e| e.to_string())?;
 
-            task.downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            if bytes_written >= expected_len {
+                return Ok(());
+            }
+
+            if attempt + 1 < MAX_PART_ATTEMPTS {
+                let delay = retry_backoff(attempt);
+                log::warn!(
+                    "[downloader] Part incomplete/interrupted for '{}' ({}/{} bytes, attempt {}/{}): {}. Resuming in {:?}...",
+                    task.filename,
+                    bytes_written,
+                    expected_len,
+                    attempt + 1,
+                    MAX_PART_ATTEMPTS,
+                    stream_err.as_deref().unwrap_or("stream closed early"),
+                    delay
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+
+            return Err(match stream_err {
+                Some(e) => format!("Read error: {}", e),
+                None => format!(
+                    "Incomplete chunk ({}/{} bytes received)",
+                    bytes_written, expected_len
+                ),
+            });
         }
 
-        file.flush().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    /// Single stream download fallback
+    /// Single stream download with automatic retry and range resume support
     async fn download_single_stream(
         client: &Client,
         task: &DownloadTask,
         effective_url: &str,
         referer: Option<&str>,
     ) -> Result<(), String> {
-        let is_cdn_redirect = effective_url != task.url && (effective_url.contains("pkey=") || effective_url.contains("sign="));
-        let mut req = client
-            .get(effective_url)
-            .header(USER_AGENT, CHUNK_USER_AGENT);
-        if let Some(r) = referer {
-            req = req.header(REFERER, r);
-        }
-        for (k, v) in &task.headers {
-            if !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("user-agent") {
-                if is_cdn_redirect && k.eq_ignore_ascii_case("cookie") {
-                    continue;
-                }
-                req = req.header(k, v);
-            }
-        }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Request failed: {}", e))?;
+        let mut bytes_written: u64 = 0;
 
-        if resp.status().as_u16() == 403 {
-            // Dynamic fallback for anti-hotlinking, foreign cookie rejection, or mobile UA binding
-            let candidates = Self::get_candidate_referers(effective_url, &task.headers);
-            let uas = [
-                CHUNK_USER_AGENT,
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
-                "netdisk;1.0",
-            ];
-            let cookie_modes = [true, false];
-
-            'stream_retry: for with_cookie in cookie_modes {
-                for ua in &uas {
-                    for ref_opt in &candidates {
-                        let mut retry_req = client
-                            .get(effective_url)
-                            .header(USER_AGENT, *ua);
-                        if let Some(ref r) = ref_opt {
-                            retry_req = retry_req.header(REFERER, r);
-                        }
-                        for (k, v) in &task.headers {
-                            if !k.eq_ignore_ascii_case("referer") && !k.eq_ignore_ascii_case("user-agent") {
-                                if !with_cookie && k.eq_ignore_ascii_case("cookie") {
-                                    continue;
-                                }
-                                retry_req = retry_req.header(k, v);
-                            }
-                        }
-                        if let Ok(retry_resp) = retry_req.send().await {
-                            if retry_resp.status().is_success() {
-                                resp = retry_resp;
-                                break 'stream_retry;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
-            log::warn!("[downloader] Stream request failed with HTTP {}: {}", status, body_preview);
-            if body_preview.contains("31045") || body_preview.contains("user not exists") {
-                return Err("HTTP 403 Forbidden: user not exists (TeraBox session cookie 'ndus' required)".to_string());
-            } else if body_preview.contains("400310") || body_preview.contains("need verify_v2") {
-                return Err("HTTP 403 Forbidden: verification required (TeraBox session cookie 'ndus' required)".to_string());
-            } else if status.as_u16() == 403 {
-                return Err("HTTP 403 Forbidden: Access denied by TeraBox CDN".to_string());
-            } else {
-                return Err(format!("HTTP status {}", status));
-            }
-        }
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&task.filepath)
-            .await
-            .map_err(|e| format!("Failed to open output file: {}", e))?;
-
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            if task.cancel_flag.load(Ordering::Relaxed) {
+        for attempt in 0..MAX_STREAM_ATTEMPTS {
+            if Self::wait_if_paused(task).await {
                 return Ok(());
             }
 
-            while task.pause_flag.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if task.cancel_flag.load(Ordering::Relaxed) {
+            let range_header = if bytes_written > 0 {
+                Some(format!("bytes={}-", bytes_written))
+            } else {
+                None
+            };
+
+            let resp = match Self::send_with_403_fallback(
+                client,
+                task,
+                effective_url,
+                referer,
+                range_header.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format_reqwest_error(&e);
+                    if attempt + 1 < MAX_STREAM_ATTEMPTS {
+                        let delay = retry_backoff(attempt);
+                        log::warn!(
+                            "[downloader] Stream request failed for '{}' (attempt {}/{}): {}. Retrying in {:?}...",
+                            task.filename, attempt + 1, MAX_STREAM_ATTEMPTS, msg, delay
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(format!("Request failed: {}", msg));
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                if is_transient_status(status) && attempt + 1 < MAX_STREAM_ATTEMPTS {
+                    let delay = retry_backoff(attempt);
+                    log::warn!(
+                        "[downloader] Stream transient HTTP {} for '{}' (attempt {}/{}). Retrying in {:?}...",
+                        status, task.filename, attempt + 1, MAX_STREAM_ATTEMPTS, delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(Self::format_http_error(resp).await);
+            }
+
+            // If resuming but server ignored Range and returned 200 OK, restart cleanly from 0
+            let resuming = bytes_written > 0 && status.as_u16() == 206;
+            if bytes_written > 0 && !resuming {
+                task.downloaded.fetch_sub(bytes_written, Ordering::Relaxed);
+                bytes_written = 0;
+            }
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(resuming)
+                .truncate(!resuming)
+                .open(&task.filepath)
+                .await
+                .map_err(|e| format!("Failed to open output file: {}", e))?;
+
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if Self::wait_if_paused(task).await {
                     return Ok(());
+                }
+
+                match chunk_res {
+                    Ok(chunk) => {
+                        file.write_all(&chunk)
+                            .await
+                            .map_err(|e| format!("Write error: {}", e))?;
+                        let n = chunk.len() as u64;
+                        bytes_written += n;
+                        task.downloaded.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        stream_err = Some(format_reqwest_error(&e));
+                        break;
+                    }
                 }
             }
 
-            let chunk = chunk_res.map_err(|e| format!("Chunk error: {}", e))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Write error: {}", e))?;
+            file.flush().await.map_err(|e| e.to_string())?;
 
-            task.downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            if let Some(err_msg) = stream_err {
+                if attempt + 1 < MAX_STREAM_ATTEMPTS {
+                    let delay = retry_backoff(attempt);
+                    log::warn!(
+                        "[downloader] Stream interrupted for '{}' at {} bytes (attempt {}/{}): {}. Retrying in {:?}...",
+                        task.filename, bytes_written, attempt + 1, MAX_STREAM_ATTEMPTS, err_msg, delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(format!("Chunk error: {}", err_msg));
+            }
+
+            return Ok(());
         }
 
-        file.flush().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 

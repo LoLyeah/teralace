@@ -50,8 +50,13 @@ export async function getEndpointStats(): Promise<EndpointHealthInfo[]> {
   return invoke<EndpointHealthInfo[]>("get_endpoint_stats");
 }
 
-export async function pingEndpointHealth(): Promise<EndpointHealthInfo[]> {
-  return invoke<EndpointHealthInfo[]>("ping_endpoint_health");
+export async function pingEndpointHealth(
+  endpoints?: ApiEndpointConfig[]
+): Promise<EndpointHealthInfo[]> {
+  return invoke<EndpointHealthInfo[]>(
+    "ping_endpoint_health",
+    endpoints ? { endpoints } : {}
+  );
 }
 
 export async function openTeraboxLogin(): Promise<string> {

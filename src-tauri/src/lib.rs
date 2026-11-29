@@ -173,7 +173,13 @@ async fn get_endpoint_stats() -> Result<Vec<EndpointHealthInfo>, String> {
 }
 
 #[tauri::command]
-async fn ping_endpoint_health(handle: tauri::AppHandle) -> Result<Vec<EndpointHealthInfo>, String> {
+async fn ping_endpoint_health(
+    handle: tauri::AppHandle,
+    endpoints: Option<Vec<ApiEndpointConfig>>,
+) -> Result<Vec<EndpointHealthInfo>, String> {
+    if let Some(eps) = endpoints {
+        return Ok(TERABOX_API.probe_endpoints(&eps).await);
+    }
     let settings = get_settings(&handle);
     TERABOX_API.balancer.update_endpoints(&settings.api_endpoints).await;
     Ok(TERABOX_API.ping_endpoints().await)
@@ -310,6 +316,11 @@ async fn save_api_endpoints(
     settings.api_endpoints = endpoints.clone();
     save_settings(&handle, &settings)?;
     TERABOX_API.balancer.update_endpoints(&endpoints).await;
+    let handle_for_ping = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let stats = TERABOX_API.ping_endpoints().await;
+        let _ = handle_for_ping.emit("endpoint-health-updated", stats);
+    });
     Ok(())
 }
 
@@ -927,6 +938,8 @@ pub fn run() {
         let handle_for_ping = app.handle().clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+            let settings = get_settings(&handle_for_ping);
+            TERABOX_API.balancer.update_endpoints(&settings.api_endpoints).await;
             log::info!("[Startup] Probing API endpoints health in background...");
             let stats = TERABOX_API.ping_endpoints().await;
             let healthy = stats.iter().filter(|s| s.healthy && !s.is_offline).count();

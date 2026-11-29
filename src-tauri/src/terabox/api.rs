@@ -33,6 +33,11 @@ impl TeraboxApi {
         self.balancer.ping_all_endpoints(&self.client).await
     }
 
+    /// Probe a caller-supplied list of endpoints without overwriting saved balancer state
+    pub async fn probe_endpoints(&self, configs: &[ApiEndpointConfig]) -> Vec<EndpointHealthInfo> {
+        self.balancer.probe_endpoints_list(&self.client, configs).await
+    }
+
     fn default_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));

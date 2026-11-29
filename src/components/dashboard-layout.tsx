@@ -390,16 +390,20 @@ export function DashboardLayout() {
     };
   }, []);
 
-  const handlePingEndpoints = async () => {
+  const pingEndpointsList = async (endpointsToProbe: ApiEndpointConfig[]) => {
     setIsPingingEndpoints(true);
     try {
-      const stats = await pingEndpointHealth();
+      const stats = await pingEndpointHealth(endpointsToProbe);
       setEndpointStats(stats);
     } catch (e) {
       console.error("Failed to ping endpoints:", e);
     } finally {
       setIsPingingEndpoints(false);
     }
+  };
+
+  const handlePingEndpoints = async () => {
+    await pingEndpointsList(apiEndpoints);
   };
 
   const handleOpenLogin = async () => {
@@ -451,6 +455,23 @@ export function DashboardLayout() {
     return () => clearInterval(interval);
   }, [refreshStats]);
 
+  const handleCancelSettings = useCallback(() => {
+    setShowSettings(false);
+    loadSettings().then((settings) => {
+      setDownloadDir(settings.downloadDir);
+      setDownloadMode(settings.downloadMode);
+      setMaxConcurrent(settings.maxConcurrent);
+      if (typeof settings.preserveFolderStructure === 'boolean') {
+        setPreserveFolderStructure(settings.preserveFolderStructure);
+      }
+      if (settings.apiEndpoints && settings.apiEndpoints.length > 0) {
+        setApiEndpoints(settings.apiEndpoints);
+      }
+      setTeraboxCookie(settings.teraboxCookie || '');
+    }).catch(() => {});
+    refreshStats();
+  }, [refreshStats, setMaxConcurrent]);
+
   const handleSaveSettings = async () => {
     try {
       await setBandwidthLimit(maxOverallLimit, maxDownloadLimit);
@@ -494,12 +515,16 @@ export function DashboardLayout() {
     setNewEpName("");
     setNewEpUrl("");
     setNewEpToken("");
+    void pingEndpointsList(updated);
   };
 
   const handleToggleEndpoint = (id: string) => {
-    setApiEndpoints(prev =>
-      prev.map(ep => (ep.id === id ? { ...ep, enabled: !ep.enabled } : ep))
-    );
+    const toggled = apiEndpoints.find(ep => ep.id === id);
+    const updated = apiEndpoints.map(ep => (ep.id === id ? { ...ep, enabled: !ep.enabled } : ep));
+    setApiEndpoints(updated);
+    if (toggled && !toggled.enabled) {
+      void pingEndpointsList(updated);
+    }
   };
 
   const handleDeleteEndpoint = (id: string) => {
@@ -1419,7 +1444,7 @@ export function DashboardLayout() {
       {showSettings && (
         <div 
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowSettings(false);
+            if (e.target === e.currentTarget) handleCancelSettings();
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-3 sm:p-4 animate-in fade-in duration-200"
         >
@@ -1440,7 +1465,7 @@ export function DashboardLayout() {
                 variant="ghost" 
                 size="icon" 
                 className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                onClick={() => setShowSettings(false)}
+                onClick={handleCancelSettings}
                 aria-label="Close settings"
               >
                 <X className="h-4 w-4" />
@@ -1866,6 +1891,7 @@ export function DashboardLayout() {
                     <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
                       {apiEndpoints.map(ep => {
                         const stat = endpointStats.find(s => s.id === ep.id);
+                        const isUnchecked = ep.enabled && !stat;
                         const isCircuitOpen = stat?.circuit_open;
                         const isOffline = stat?.is_offline;
                         return (
@@ -1878,10 +1904,16 @@ export function DashboardLayout() {
                                 <span className={cn(
                                   "w-2 h-2 rounded-full shrink-0",
                                   !ep.enabled ? "bg-muted-foreground" :
+                                  isUnchecked ? "bg-amber-400 animate-pulse" :
                                   isOffline ? "bg-destructive animate-pulse" :
                                   isCircuitOpen ? "bg-amber-500 animate-pulse" : "bg-emerald-500"
                                 )} />
                                 <span className="font-semibold truncate">{ep.name}</span>
+                                {isUnchecked && (
+                                  <span className="text-[10px] text-amber-500 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded font-mono">
+                                    {isPingingEndpoints ? "Checking..." : "Unchecked"}
+                                  </span>
+                                )}
                                 {isOffline && (
                                   <span className="text-[10px] text-destructive bg-destructive/10 border border-destructive/20 px-1.5 py-0.5 rounded font-mono">
                                     Offline ({stat?.last_error || "unreachable"})
@@ -1892,7 +1924,7 @@ export function DashboardLayout() {
                                     Cooldown: {stat?.circuit_remaining_s}s
                                   </span>
                                 )}
-                                {!isOffline && !isCircuitOpen && stat && stat.avg_latency_ms > 0 && (
+                                {!isUnchecked && !isOffline && !isCircuitOpen && stat && stat.avg_latency_ms > 0 && (
                                   <span className="text-[10px] text-emerald-500 font-mono">
                                     {stat.avg_latency_ms}ms
                                   </span>
@@ -1909,7 +1941,7 @@ export function DashboardLayout() {
                                 className="h-7 text-[10px] px-2.5"
                                 onClick={() => handleToggleEndpoint(ep.id)}
                               >
-                                {!ep.enabled ? "Disabled" : isOffline ? "Offline" : "Active"}
+                                {!ep.enabled ? "Disabled" : isUnchecked ? (isPingingEndpoints ? "Checking" : "Unchecked") : isOffline ? "Offline" : "Active"}
                               </Button>
                               <Button 
                                 variant="ghost" 
@@ -2406,7 +2438,7 @@ export function DashboardLayout() {
                 <span>Quit App</span>
               </Button>
               <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" className="h-9 px-3.5" onClick={() => setShowSettings(false)}>Cancel</Button>
+                <Button variant="outline" size="sm" className="h-9 px-3.5" onClick={handleCancelSettings}>Cancel</Button>
                 <Button size="sm" className="h-9 px-4" onClick={handleSaveSettings}>Save Changes</Button>
               </div>
             </div>

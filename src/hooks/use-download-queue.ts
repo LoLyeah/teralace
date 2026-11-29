@@ -135,18 +135,29 @@ function loadInitialQueue(): QueueItem[] {
 }
 
 /**
- * Checks if an error message indicates an HTTP 403 Forbidden or expired link response.
+ * Checks if an error message indicates an HTTP 403 Forbidden, expired link, or transient transport failure
+ * that may succeed with a freshly resolved CDN link.
  */
-function isForbiddenError(errorMessage?: string | null): boolean {
-  if (!errorMessage) return false;
+function isRetriableDownloadError(errorMessage?: string | null): { is403: boolean; shouldRefetch: boolean } {
+  if (!errorMessage) return { is403: false, shouldRefetch: false };
   const msg = errorMessage.toLowerCase();
-  return (
+  const is403 =
     msg.includes("403") ||
     msg.includes("forbidden") ||
     msg.includes("access denied") ||
     msg.includes("user not exists") ||
-    msg.includes("31045")
-  );
+    msg.includes("31045");
+  const isTransient =
+    msg.includes("range request failed") ||
+    msg.includes("request failed") ||
+    msg.includes("read error") ||
+    msg.includes("chunk error") ||
+    msg.includes("timed out");
+  return { is403, shouldRefetch: is403 || isTransient };
+}
+
+function isForbiddenError(errorMessage?: string | null): boolean {
+  return isRetriableDownloadError(errorMessage).is403;
 }
 
 export function useDownloadQueue() {
@@ -390,18 +401,20 @@ export function useDownloadQueue() {
                 notifyDownloadComplete(item.file.name);
               }
             } else if (status.status === "error" || status.status === "removed") {
-              // 1. Auto-refetch direct link on HTTP 403 Forbidden
-              const is403 = isForbiddenError(status.error_message);
+              // 1. Auto-refetch direct link once on HTTP 403 Forbidden or exhausted transient CDN failure
+              const { is403, shouldRefetch } = isRetriableDownloadError(status.error_message);
               const retries = item.linkRetries || 0;
 
-              if (status.status === "error" && is403 && retries < 1 && !retrying403Ref.current.has(item.id)) {
+              if (status.status === "error" && shouldRefetch && retries < 1 && !retrying403Ref.current.has(item.id)) {
                 retrying403Ref.current.add(item.id);
-                console.log(`[Queue] 403 Forbidden detected for ${item.file.name}. Auto-refetching fresh download link (attempt 1/1)...`);
+                console.log(`[Queue] Retriable error detected for ${item.file.name} (${status.error_message}). Auto-refetching fresh download link (attempt 1/1)...`);
 
                 updateItem(item.id, {
                   status: "fetching_link",
                   linkRetries: retries + 1,
-                  error: "Link expired (HTTP 403). Auto-refetching fresh link...",
+                  error: is403
+                    ? "Link expired (HTTP 403). Auto-refetching fresh link..."
+                    : "CDN connection dropped. Auto-refetching fresh link...",
                   speed: 0,
                   gid: undefined,
                 });
