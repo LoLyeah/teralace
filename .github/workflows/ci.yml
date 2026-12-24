@@ -19,15 +19,16 @@ jobs:
           node-version: 22
 
       - name: Install Frontend Dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Run Frontend Tests
+        run: npm test
 
       - name: Build Frontend Bundle
         run: npm run build
 
   check-rust:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -38,19 +39,21 @@ jobs:
 
       - name: Build Frontend First
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Cargo Check and Capture Log
+      - name: Cargo Check, Clippy, and Test
         shell: bash
         run: |
           cd src-tauri
-          cargo check > ../cargo_check.log 2>&1 || true
-          cd ..
-          cat cargo_check.log
+          cargo check 2>&1 | tee ../cargo_check.log
+          cargo clippy --all-targets 2>&1 | tee -a ../cargo_check.log
+          cargo test 2>&1 | tee -a ../cargo_check.log
 
       - name: Upload Cargo Check Log
         if: always()
@@ -58,25 +61,7 @@ jobs:
         with:
           name: cargo-check-log
           path: cargo_check.log
-
-      - name: Push Log to debug-cargo Branch
-        if: always()
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -B debug-cargo
-          git add -f cargo_check.log
-          git commit -m "debug: cargo check output" || true
-          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" debug-cargo || true
-
-      - name: Verify Check Status
-        shell: bash
-        run: |
-          if grep -iE "error(\[|:)" cargo_check.log; then
-            echo "Cargo check failed with errors!"
-            exit 1
-          fi
+          if-no-files-found: ignore
 
   check-rust-linux:
     runs-on: ubuntu-22.04
@@ -90,7 +75,7 @@ jobs:
 
       - name: Build Frontend First
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Install Linux Dependencies
@@ -105,12 +90,16 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Cargo Check Linux
+      - name: Cargo Check, Clippy, and Test (Linux)
         shell: bash
         run: |
           cd src-tauri
           cargo check
+          cargo clippy --all-targets
+          cargo test
 
   check-android:
     runs-on: ubuntu-latest
@@ -145,7 +134,7 @@ jobs:
 
       - name: Install Frontend Dependencies & Build Bundle
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Initialize Android Target & Inject Permissions
