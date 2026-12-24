@@ -109,25 +109,14 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("check_for_updates");
 }
 
-export async function startAria2(): Promise<void> {
-  return invoke<void>("start_aria2");
-}
-
-export async function stopAria2(): Promise<void> {
-  return invoke<void>("stop_aria2");
-}
-
-export async function isAria2Running(): Promise<boolean> {
-  return invoke<boolean>("is_aria2_running");
-}
-
 export async function addDownload(
   url: string,
   dir?: string,
   filename?: string,
-  subpath?: string
+  subpath?: string,
+  resumeKey?: string
 ): Promise<string> {
-  return invoke<string>("add_download", { url, dir, filename, subpath });
+  return invoke<string>("add_download", { url, dir, filename, subpath, resumeKey });
 }
 
 export async function getDownloadStatus(gid: string): Promise<DownloadInfo> {
@@ -144,6 +133,10 @@ export async function resumeDownload(gid: string): Promise<string> {
 
 export async function cancelDownload(gid: string): Promise<string> {
   return invoke<string>("cancel_download", { gid });
+}
+
+export async function clearFinishedDownloads(): Promise<number> {
+  return invoke<number>("clear_finished_downloads");
 }
 
 export async function getAllDownloads(): Promise<DownloadInfo[]> {

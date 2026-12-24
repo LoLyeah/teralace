@@ -1,18 +1,19 @@
 mod downloader;
+mod fs_utils;
 pub mod logging;
 mod settings;
 mod terabox;
 
 use downloader::{DownloadInfo, DownloadManager, DownloadOptions};
+use fs_utils::{is_path_within_allowed_roots, sanitize_filename, sanitize_subpath_components};
 use logging::LogEntry;
-use settings::types::{default_api_endpoints, AppSettings};
+use settings::{load_settings, save_settings, AppSettings};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use tauri::Emitter;
-use tauri_plugin_store::StoreExt;
 use terabox::{
-    ApiEndpointConfig, DownloadLink, DownloadParams, EndpointHealthInfo, TeraboxApi,
-    TeraboxFileInfo, TeraboxInfo,
+    format_cookie_header, ApiEndpointConfig, DownloadLink, DownloadParams, EndpointHealthInfo,
+    TeraboxApi, TeraboxFileInfo, TeraboxInfo,
 };
 
 #[cfg(desktop)]
@@ -28,95 +29,47 @@ static TERABOX_API: LazyLock<TeraboxApi> = LazyLock::new(|| {
     TeraboxApi::new(&default_settings.api_endpoints)
 });
 
-fn get_settings(handle: &tauri::AppHandle) -> AppSettings {
-    let mut settings = if let Ok(store) = handle.store("settings") {
-        if let Some(value) = store.get("app_settings") {
-            serde_json::from_value(value).unwrap_or_default()
-        } else {
-            AppSettings::default()
-        }
-    } else {
-        AppSettings::default()
-    };
-
-    // Cross-check store "settings.json" (written by frontend saveSettings under "config")
-    if let Ok(json_store) = handle.store("settings.json") {
-        if let Some(val) = json_store.get("config") {
-            if let Some(cookie) = val.get("teraboxCookie").and_then(|c| c.as_str()) {
-                let trimmed = cookie.trim();
-                if !trimmed.is_empty() && settings.terabox_cookie.as_deref().unwrap_or("").is_empty() {
-                    settings.terabox_cookie = Some(trimmed.to_string());
-                }
-            }
-            if let Some(dir) = val.get("downloadDir").and_then(|d| d.as_str()) {
-                let trimmed = dir.trim();
-                if !trimmed.is_empty() && (settings.download_dir.is_empty() || settings.download_dir == "downloads") {
-                    settings.download_dir = trimmed.to_string();
-                }
-            }
-            if let Some(concurrent) = val.get("maxConcurrent").and_then(|c| c.as_u64()) {
-                if concurrent > 0 {
-                    settings.max_concurrent = concurrent as u32;
-                }
-            }
-        }
+async fn sync_runtime_settings(settings: &AppSettings) {
+    if !settings.download_dir.trim().is_empty() && settings.download_dir != "downloads" {
+        DOWNLOAD_MANAGER
+            .set_default_dir(PathBuf::from(&settings.download_dir))
+            .await;
     }
-
-    // Ensure default teralace endpoint is present for existing configs
-    let default_endpoints = default_api_endpoints();
-    if !settings
-        .api_endpoints
-        .iter()
-        .any(|ep| ep.id == "default-teralace" || ep.url.contains("teralace.secretrizqi.workers.dev"))
-    {
-        if let Some(default_ep) = default_endpoints.first() {
-            settings.api_endpoints.insert(0, default_ep.clone());
-        }
-    }
-
-    settings
-}
-
-fn save_settings(handle: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
-    if let Ok(store) = handle.store("settings") {
-        let value = serde_json::to_value(settings)
-            .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-        store.set("app_settings", value);
-        let _ = store.save();
-    }
-
-    // Mirror to settings.json for seamless frontend synchronization
-    if let Ok(json_store) = handle.store("settings.json") {
-        let mut config = json_store.get("config").unwrap_or_else(|| serde_json::json!({}));
-        if let Some(obj) = config.as_object_mut() {
-            if let Some(ref cookie) = settings.terabox_cookie {
-                obj.insert("teraboxCookie".to_string(), serde_json::Value::String(cookie.clone()));
-            }
-            if !settings.download_dir.is_empty() {
-                obj.insert("downloadDir".to_string(), serde_json::Value::String(settings.download_dir.clone()));
-            }
-            obj.insert("maxConcurrent".to_string(), serde_json::json!(settings.max_concurrent));
-        }
-        json_store.set("config", config);
-        let _ = json_store.save();
-    }
-
-    Ok(())
+    DOWNLOAD_MANAGER
+        .set_max_connections(settings.max_connections as usize)
+        .await;
+    DOWNLOAD_MANAGER
+        .set_bandwidth_limits(
+            settings.max_overall_download_limit_kb_per_sec,
+            settings.max_download_limit_kb_per_sec,
+        )
+        .await;
+    TERABOX_API
+        .balancer
+        .update_endpoints(&settings.api_endpoints)
+        .await;
 }
 
 #[tauri::command]
 async fn save_terabox_cookie(handle: tauri::AppHandle, cookie: String) -> Result<(), String> {
-    let mut settings = get_settings(&handle);
+    let mut settings = load_settings(&handle);
     let trimmed = cookie.trim().to_string();
-    settings.terabox_cookie = if trimmed.is_empty() { None } else { Some(trimmed) };
+    settings.terabox_cookie = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
     save_settings(&handle, &settings)?;
-    log::info!("[save_terabox_cookie] TeraBox session cookie updated (has_cookie: {})", settings.terabox_cookie.is_some());
+    log::info!(
+        "[save_terabox_cookie] TeraBox session cookie updated (has_cookie: {})",
+        settings.terabox_cookie.is_some()
+    );
     Ok(())
 }
 
 #[tauri::command]
 async fn get_terabox_info(handle: tauri::AppHandle, url: String) -> Result<TeraboxInfo, String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     TERABOX_API
         .balancer
         .update_endpoints(&settings.api_endpoints)
@@ -133,7 +86,7 @@ async fn get_folder_contents(
     surl: String,
     folder_path: String,
 ) -> Result<Vec<TeraboxFileInfo>, String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     TERABOX_API
         .get_folder_contents(&surl, &folder_path, settings.terabox_cookie.as_deref())
         .await
@@ -145,7 +98,7 @@ async fn get_folder_files_recursive(
     surl: String,
     folder_path: String,
 ) -> Result<Vec<TeraboxFileInfo>, String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     TERABOX_API
         .get_folder_files_recursive(&surl, &folder_path, settings.terabox_cookie.as_deref())
         .await
@@ -156,9 +109,13 @@ async fn get_download_link(
     handle: tauri::AppHandle,
     params: DownloadParams,
 ) -> Result<DownloadLink, String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     TERABOX_API
-        .get_download_link(params, settings.terabox_cookie.as_deref())
+        .get_download_link(
+            params,
+            settings.terabox_cookie.as_deref(),
+            settings.indexsubtitle_api_key.as_deref(),
+        )
         .await
 }
 
@@ -180,8 +137,11 @@ async fn ping_endpoint_health(
     if let Some(eps) = endpoints {
         return Ok(TERABOX_API.probe_endpoints(&eps).await);
     }
-    let settings = get_settings(&handle);
-    TERABOX_API.balancer.update_endpoints(&settings.api_endpoints).await;
+    let settings = load_settings(&handle);
+    TERABOX_API
+        .balancer
+        .update_endpoints(&settings.api_endpoints)
+        .await;
     Ok(TERABOX_API.ping_endpoints().await)
 }
 
@@ -238,7 +198,7 @@ async fn open_terabox_login(handle: tauri::AppHandle) -> Result<String, String> 
                             log::info!("[open_terabox_login] TeraBox ndus cookie auto-captured successfully!");
                             let nav_handle = handle_for_nav.clone();
                             tauri::async_runtime::spawn(async move {
-                                let mut settings = get_settings(&nav_handle);
+                                let mut settings = load_settings(&nav_handle);
                                 settings.terabox_cookie = Some(clean_cookie.clone());
                                 let _ = save_settings(&nav_handle, &settings);
                                 let _ = nav_handle.emit("terabox-cookie-captured", clean_cookie);
@@ -257,14 +217,12 @@ async fn open_terabox_login(handle: tauri::AppHandle) -> Result<String, String> 
             Ok(win) => {
                 log::info!("[open_terabox_login] TeraBox login window launched successfully");
                 let close_handle = h.clone();
-                win.on_window_event(move |event| {
-                    match event {
-                        tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
-                            log::info!("[open_terabox_login] Login window closed/destroyed");
-                            let _ = close_handle.emit("terabox-login-closed", ());
-                        }
-                        _ => {}
+                win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
+                        log::info!("[open_terabox_login] Login window closed/destroyed");
+                        let _ = close_handle.emit("terabox-login-closed", ());
                     }
+                    _ => {}
                 });
             }
             Err(e) => {
@@ -287,7 +245,7 @@ async fn open_terabox_login(handle: tauri::AppHandle) -> Result<String, String> 
                 window.AndroidLogin.openLoginDialog(); \
             } else if (typeof window !== 'undefined' && window.onTeraboxLoginDismissed) { \
                 window.onTeraboxLoginDismissed(); \
-            }"
+            }",
         );
         Ok("opened_internal".to_string())
     } else {
@@ -312,7 +270,7 @@ async fn save_api_endpoints(
     handle: tauri::AppHandle,
     endpoints: Vec<ApiEndpointConfig>,
 ) -> Result<(), String> {
-    let mut settings = get_settings(&handle);
+    let mut settings = load_settings(&handle);
     settings.api_endpoints = endpoints.clone();
     save_settings(&handle, &settings)?;
     TERABOX_API.balancer.update_endpoints(&endpoints).await;
@@ -333,28 +291,19 @@ async fn add_download(
     dir: Option<String>,
     filename: Option<String>,
     subpath: Option<String>,
+    resume_key: Option<String>,
 ) -> Result<String, String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     let mut headers = Vec::new();
-    if let Some(cookie) = &settings.terabox_cookie {
-        let cookie_str = cookie.trim().trim_matches('"').trim_matches('\'').trim();
-        if !cookie_str.is_empty() {
-            let formatted = if cookie_str.contains('=') {
-                cookie_str.to_string()
-            } else {
-                format!("ndus={}", cookie_str)
-            };
-            headers.push(("Cookie".to_string(), formatted));
-        }
+    if let Some(formatted) = settings.terabox_cookie.as_deref().and_then(format_cookie_header) {
+        headers.push(("Cookie".to_string(), formatted));
     }
 
-    // Determine effective target directory with Android fallback
     let base_dir: PathBuf = if let Some(d) = dir.filter(|s| !s.trim().is_empty()) {
         PathBuf::from(d)
     } else {
         #[cfg(target_os = "android")]
         {
-            // On Android, verify settings path is an absolute Android path, otherwise fall back to public Download/Teralace
             if !settings.download_dir.trim().is_empty() && settings.download_dir.starts_with('/') {
                 PathBuf::from(&settings.download_dir)
             } else {
@@ -368,7 +317,7 @@ async fn add_download(
         }
         #[cfg(not(target_os = "android"))]
         {
-            if !settings.download_dir.trim().is_empty() {
+            if !settings.download_dir.trim().is_empty() && settings.download_dir != "downloads" {
                 PathBuf::from(&settings.download_dir)
             } else {
                 DOWNLOAD_MANAGER.get_default_dir().await
@@ -376,42 +325,36 @@ async fn add_download(
         }
     };
 
-    // If subpath is specified, append safely to base_dir
     let mut target_dir = base_dir;
     if let Some(sub) = subpath.filter(|s| !s.trim().is_empty()) {
-        let clean = sub.replace('\\', "/");
-        for comp in clean.split('/') {
-            let trimmed = comp.trim();
-            if !trimmed.is_empty() && trimmed != ".." && trimmed != "." {
-                target_dir.push(trimmed);
-            }
+        for segment in sanitize_subpath_components(&sub) {
+            target_dir.push(segment);
         }
     }
 
-    // If filename contains directory path segments, split and append them to target_dir
-    let final_filename = if let Some(fname) = filename {
+    let final_filename = filename.map(|fname| {
         let clean = fname.replace('\\', "/");
         if let Some(idx) = clean.rfind('/') {
             let dir_part = &clean[..idx];
             let name_part = &clean[idx + 1..];
-            for comp in dir_part.split('/') {
-                let trimmed = comp.trim();
-                if !trimmed.is_empty() && trimmed != ".." && trimmed != "." {
-                    target_dir.push(trimmed);
-                }
+            for segment in sanitize_subpath_components(dir_part) {
+                target_dir.push(segment);
             }
-            Some(name_part.to_string())
+            sanitize_filename(name_part)
         } else {
-            Some(clean)
+            sanitize_filename(&clean)
         }
-    } else {
-        None
-    };
+    });
 
     let options = DownloadOptions {
         dir: Some(target_dir.to_string_lossy().to_string()),
         out: final_filename,
-        headers: if headers.is_empty() { None } else { Some(headers) },
+        headers: if headers.is_empty() {
+            None
+        } else {
+            Some(headers)
+        },
+        resume_key,
         ..Default::default()
     };
     DOWNLOAD_MANAGER.add_download(&url, Some(options)).await
@@ -438,6 +381,11 @@ async fn cancel_download(gid: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn clear_finished_downloads() -> Result<usize, String> {
+    Ok(DOWNLOAD_MANAGER.clear_finished_downloads().await)
+}
+
+#[tauri::command]
 async fn get_all_downloads() -> Result<Vec<DownloadInfo>, String> {
     DOWNLOAD_MANAGER.get_all_downloads().await
 }
@@ -460,38 +408,21 @@ async fn resume_all_downloads() -> Result<String, String> {
     Ok("ok".to_string())
 }
 
+async fn resolve_download_dir(handle: &tauri::AppHandle, path: Option<String>) -> PathBuf {
+    if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(p);
+    }
+    let settings = load_settings(handle);
+    if !settings.download_dir.trim().is_empty() && settings.download_dir != "downloads" {
+        PathBuf::from(settings.download_dir)
+    } else {
+        DOWNLOAD_MANAGER.get_default_dir().await
+    }
+}
+
 #[tauri::command]
 async fn open_download_dir(handle: tauri::AppHandle, path: Option<String>) -> Result<(), String> {
-    let target = if let Some(p) = path {
-        if !p.trim().is_empty() {
-            p
-        } else {
-            let settings = get_settings(&handle);
-            if !settings.download_dir.is_empty() {
-                settings.download_dir
-            } else {
-                DOWNLOAD_MANAGER
-                    .get_default_dir()
-                    .await
-                    .to_string_lossy()
-                    .to_string()
-            }
-        }
-    } else {
-        let settings = get_settings(&handle);
-        if !settings.download_dir.is_empty() {
-            settings.download_dir
-        } else {
-            DOWNLOAD_MANAGER
-                .get_default_dir()
-                .await
-                .to_string_lossy()
-                .to_string()
-        }
-    };
-
-    // Ensure the folder exists on disk before launching file explorer, otherwise Windows defaults to Documents
-    let target_path = std::path::PathBuf::from(&target);
+    let target_path = resolve_download_dir(&handle, path).await;
     if !target_path.exists() {
         let _ = tokio::fs::create_dir_all(&target_path).await;
     }
@@ -502,28 +433,12 @@ async fn open_download_dir(handle: tauri::AppHandle, path: Option<String>) -> Re
         dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     };
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "android"))]
     {
-        let win_path = final_target.to_string_lossy().replace('/', "\\");
-        std::process::Command::new("explorer")
-            .arg(&win_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&final_target)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-    }
-
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&final_target)
-            .spawn()
+        use tauri_plugin_opener::OpenerExt;
+        handle
+            .opener()
+            .open_path(final_target.to_string_lossy().to_string(), None::<&str>)
             .map_err(|e| format!("Failed to open folder: {}", e))?;
     }
 
@@ -531,8 +446,14 @@ async fn open_download_dir(handle: tauri::AppHandle, path: Option<String>) -> Re
     {
         use tauri::Manager;
         if let Some(window) = handle.get_webview_window("main") {
-            let escaped = final_target.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'");
-            let _ = window.eval(&format!("window.AndroidOpener && window.AndroidOpener.openFolder('{}')", escaped));
+            let escaped = final_target
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'");
+            let _ = window.eval(&format!(
+                "window.AndroidOpener && window.AndroidOpener.openFolder('{}')",
+                escaped
+            ));
         }
     }
 
@@ -546,28 +467,12 @@ async fn open_file(handle: tauri::AppHandle, path: String) -> Result<(), String>
         return Err(format!("File does not exist: {}", path));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "android"))]
     {
-        let win_path = path.replace('/', "\\");
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", &win_path])
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
+        use tauri_plugin_opener::OpenerExt;
+        handle
+            .opener()
+            .open_path(&path, None::<&str>)
             .map_err(|e| format!("Failed to open file: {}", e))?;
     }
 
@@ -576,7 +481,10 @@ async fn open_file(handle: tauri::AppHandle, path: String) -> Result<(), String>
         use tauri::Manager;
         if let Some(window) = handle.get_webview_window("main") {
             let escaped = path.replace('\\', "\\\\").replace('\'', "\\'");
-            let _ = window.eval(&format!("window.AndroidOpener && window.AndroidOpener.openFile('{}')", escaped));
+            let _ = window.eval(&format!(
+                "window.AndroidOpener && window.AndroidOpener.openFile('{}')",
+                escaped
+            ));
         }
     }
 
@@ -597,8 +505,11 @@ pub struct UpdateCheckResult {
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let parse = |v: &str| -> Vec<u32> {
         v.trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
             .split('.')
-            .filter_map(|s| s.split('-').next().unwrap_or("").parse().ok())
+            .filter_map(|s| s.parse().ok())
             .collect()
     };
     let l = parse(latest);
@@ -617,7 +528,10 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
-        .user_agent(format!("Teralace-Update-Checker/{} (https://github.com/LoLyeah/teralace)", current_version))
+        .user_agent(format!(
+            "Teralace-Update-Checker/{} (https://github.com/LoLyeah/teralace)",
+            current_version
+        ))
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
@@ -630,7 +544,6 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let mut release_notes: Option<String> = None;
     let mut published_at: Option<String> = None;
 
-    // 1. Try official GitHub API first
     if let Ok(res) = client
         .get("https://api.github.com/repos/LoLyeah/teralace/releases/latest")
         .header(reqwest::header::ACCEPT, "application/vnd.github.v3+json")
@@ -653,15 +566,13 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             }
         } else {
             log::warn!(
-                "[UpdateCheck] GitHub API returned status: {} (rate-limited or blocked). Falling back to web redirect.",
+                "[UpdateCheck] GitHub API returned status: {}. Falling back to web redirect.",
                 res.status()
             );
         }
     }
 
-    // 2. Fallback: Probing web redirect at /releases/latest (not subject to GitHub REST API 60 req/hr rate limit)
     if !api_succeeded {
-        log::info!("[UpdateCheck] Probing web redirect at https://github.com/LoLyeah/teralace/releases/latest");
         if let Ok(web_res) = client
             .get("https://github.com/LoLyeah/teralace/releases/latest")
             .send()
@@ -681,9 +592,7 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         }
     }
 
-    // 3. Fallback: Probing GitHub releases.atom RSS feed (Fastly CDN cached, zero API rate limits)
     if !api_succeeded {
-        log::info!("[UpdateCheck] Probing GitHub releases.atom feed");
         if let Ok(atom_res) = client
             .get("https://github.com/LoLyeah/teralace/releases.atom")
             .send()
@@ -696,7 +605,10 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
                         let tag = slice.split(['"', '\'', '<', '>']).next().unwrap_or("").trim();
                         if !tag.is_empty() {
                             tag_name = tag.to_string();
-                            release_url = format!("https://github.com/LoLyeah/teralace/releases/tag/{}", tag);
+                            release_url = format!(
+                                "https://github.com/LoLyeah/teralace/releases/tag/{}",
+                                tag
+                            );
                             release_name = Some(format!("Teralace {}", tag));
                             api_succeeded = true;
                         }
@@ -726,18 +638,40 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 
 #[tauri::command]
 async fn delete_file_from_disk(handle: tauri::AppHandle, path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&path);
-    if p.exists() {
-        if p.is_dir() {
-            std::fs::remove_dir_all(&p).map_err(|e| format!("Failed to delete directory: {}", e))?;
-        } else {
-            std::fs::remove_file(&p).map_err(|e| format!("Failed to delete file: {}", e))?;
-        }
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Ok(());
+    }
+
+    let settings = load_settings(&handle);
+    let mut allowed_roots = vec![DOWNLOAD_MANAGER.get_default_dir().await];
+    if !settings.download_dir.trim().is_empty() && settings.download_dir != "downloads" {
+        allowed_roots.push(PathBuf::from(&settings.download_dir));
+    }
+    #[cfg(target_os = "android")]
+    {
+        allowed_roots.push(PathBuf::from("/storage/emulated/0/Download/Teralace"));
+        allowed_roots.push(PathBuf::from("/storage/emulated/0/Download"));
+        allowed_roots.push(PathBuf::from("/sdcard/Download"));
+        allowed_roots.push(PathBuf::from(
+            "/data/data/com.teralace.downloader/files/Download",
+        ));
+    }
+
+    if !is_path_within_allowed_roots(&p, &allowed_roots) {
+        return Err(
+            "Refusing to delete path outside configured download directory.".to_string(),
+        );
+    }
+
+    if p.is_dir() {
+        std::fs::remove_dir_all(&p).map_err(|e| format!("Failed to delete directory: {}", e))?;
+    } else {
+        std::fs::remove_file(&p).map_err(|e| format!("Failed to delete file: {}", e))?;
     }
 
     #[cfg(target_os = "android")]
     {
-        // Tell Android MediaScanner to update so Gallery / Media player removes deleted files immediately
         use tauri_plugin_opener::OpenerExt;
         let scan_uri = format!("scan:{}", path);
         let _ = handle.opener().open_url(scan_uri, None::<&str>);
@@ -746,38 +680,25 @@ async fn delete_file_from_disk(handle: tauri::AppHandle, path: String) -> Result
     Ok(())
 }
 
-// Backward compatibility stubs for UI
-#[tauri::command]
-async fn start_aria2() -> Result<(), String> {
-    Ok(())
-}
-
-#[tauri::command]
-async fn stop_aria2() -> Result<(), String> {
-    Ok(())
-}
-
-#[tauri::command]
-async fn is_aria2_running() -> bool {
-    true
-}
-
 #[tauri::command]
 async fn set_bandwidth_limit(
     handle: tauri::AppHandle,
     max_overall_limit_kb_per_sec: u64,
     max_download_limit_kb_per_sec: u64,
 ) -> Result<(), String> {
-    let mut settings = get_settings(&handle);
+    let mut settings = load_settings(&handle);
     settings.max_overall_download_limit_kb_per_sec = max_overall_limit_kb_per_sec;
     settings.max_download_limit_kb_per_sec = max_download_limit_kb_per_sec;
     save_settings(&handle, &settings)?;
+    DOWNLOAD_MANAGER
+        .set_bandwidth_limits(max_overall_limit_kb_per_sec, max_download_limit_kb_per_sec)
+        .await;
     Ok(())
 }
 
 #[tauri::command]
 async fn get_bandwidth_limit(handle: tauri::AppHandle) -> Result<(u64, u64), String> {
-    let settings = get_settings(&handle);
+    let settings = load_settings(&handle);
     Ok((
         settings.max_overall_download_limit_kb_per_sec,
         settings.max_download_limit_kb_per_sec,
@@ -786,7 +707,7 @@ async fn get_bandwidth_limit(handle: tauri::AppHandle) -> Result<(u64, u64), Str
 
 #[tauri::command]
 async fn get_app_settings(handle: tauri::AppHandle) -> Result<AppSettings, String> {
-    Ok(get_settings(&handle))
+    Ok(load_settings(&handle))
 }
 
 #[tauri::command]
@@ -794,19 +715,8 @@ async fn save_app_settings(
     handle: tauri::AppHandle,
     settings: AppSettings,
 ) -> Result<(), String> {
-    if !settings.download_dir.is_empty() {
-        DOWNLOAD_MANAGER
-            .set_default_dir(PathBuf::from(&settings.download_dir))
-            .await;
-    }
-    DOWNLOAD_MANAGER
-        .set_max_connections(settings.max_connections as usize)
-        .await;
-    TERABOX_API
-        .balancer
-        .update_endpoints(&settings.api_endpoints)
-        .await;
     save_settings(&handle, &settings)?;
+    sync_runtime_settings(&settings).await;
     Ok(())
 }
 
@@ -909,7 +819,10 @@ fn get_debug_log_mode() -> Result<bool, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init_logger();
-    log::info!("[App] Teralace initialized (version {})", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "[App] Teralace initialized (version {})",
+        env!("CARGO_PKG_VERSION")
+    );
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -935,16 +848,27 @@ pub fn run() {
             }
         }
 
-        let handle_for_ping = app.handle().clone();
+        let handle_for_init = app.handle().clone();
         tauri::async_runtime::spawn(async move {
+            let emit_handle = handle_for_init.clone();
+            DOWNLOAD_MANAGER
+                .set_progress_callback(std::sync::Arc::new(move |infos| {
+                    let _ = emit_handle.emit("downloads-progress", &infos);
+                }))
+                .await;
+            let settings = load_settings(&handle_for_init);
+            sync_runtime_settings(&settings).await;
+
             tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-            let settings = get_settings(&handle_for_ping);
-            TERABOX_API.balancer.update_endpoints(&settings.api_endpoints).await;
             log::info!("[Startup] Probing API endpoints health in background...");
             let stats = TERABOX_API.ping_endpoints().await;
             let healthy = stats.iter().filter(|s| s.healthy && !s.is_offline).count();
-            log::info!("[Startup] Endpoints checked: {} total, {} online", stats.len(), healthy);
-            let _ = handle_for_ping.emit("endpoint-health-updated", stats);
+            log::info!(
+                "[Startup] Endpoints checked: {} total, {} online",
+                stats.len(),
+                healthy
+            );
+            let _ = handle_for_init.emit("endpoint-health-updated", stats);
         });
 
         Ok(())
@@ -961,14 +885,12 @@ pub fn run() {
             ping_endpoint_health,
             open_terabox_login,
             save_api_endpoints,
-            start_aria2,
-            stop_aria2,
-            is_aria2_running,
             add_download,
             get_download_status,
             pause_download,
             resume_download,
             cancel_download,
+            clear_finished_downloads,
             get_all_downloads,
             pause_all_downloads,
             resume_all_downloads,
@@ -990,4 +912,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_newer_version_handles_semver_and_v_prefix() {
+        assert!(is_newer_version("1.3.0", "1.2.9"));
+        assert!(is_newer_version("v2.0.0", "1.9.9"));
+        assert!(is_newer_version("1.2.10", "1.2.9"));
+        assert!(is_newer_version("1.2.9.1", "1.2.9"));
+        assert!(!is_newer_version("1.2.9", "1.2.9"));
+        assert!(!is_newer_version("1.2.8", "1.2.9"));
+        assert!(!is_newer_version("v1.2.9-beta.1", "1.2.9"));
+    }
 }

@@ -91,17 +91,19 @@ export interface EndpointHealthInfo {
 
 export interface AppSettings {
   download_dir: string;
+  download_mode: number;
   max_connections: number;
   split_count: number;
   min_split_size: string;
   user_agent: string;
-  auto_start_aria2: boolean;
   theme: string;
   max_overall_download_limit_kb_per_sec: number;
   max_download_limit_kb_per_sec: number;
   api_endpoints: ApiEndpointConfig[];
   terabox_cookie?: string | null;
   max_concurrent: number;
+  preserve_folder_structure: boolean;
+  indexsubtitle_api_key?: string | null;
 }
 
 export interface LogEntry {

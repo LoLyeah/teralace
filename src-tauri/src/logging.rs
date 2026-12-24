@@ -96,6 +96,12 @@ impl AppLogger {
     }
 }
 
+impl Default for AppLogger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Log for AppLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         let is_debug = self.is_debug_mode();

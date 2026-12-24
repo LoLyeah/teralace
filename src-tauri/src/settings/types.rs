@@ -1,16 +1,25 @@
-use serde::{Deserialize, Serialize};
 use crate::terabox::types::ApiEndpointConfig;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_download_dir")]
     pub download_dir: String,
+    #[serde(default = "default_download_mode")]
+    pub download_mode: i32,
+    #[serde(default = "default_max_connections")]
     pub max_connections: u32,
+    #[serde(default = "default_split_count")]
     pub split_count: u32,
+    #[serde(default = "default_min_split_size")]
     pub min_split_size: String,
+    #[serde(default = "default_user_agent")]
     pub user_agent: String,
-    pub auto_start_aria2: bool,
+    #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
     pub max_overall_download_limit_kb_per_sec: u64,
+    #[serde(default)]
     pub max_download_limit_kb_per_sec: u64,
     #[serde(default = "default_api_endpoints")]
     pub api_endpoints: Vec<ApiEndpointConfig>,
@@ -20,10 +29,56 @@ pub struct AppSettings {
     pub max_concurrent: u32,
     #[serde(default = "default_true")]
     pub preserve_folder_structure: bool,
+    #[serde(default)]
+    pub indexsubtitle_api_key: Option<String>,
+}
+
+pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
+
+fn default_download_dir() -> String {
+    #[cfg(target_os = "android")]
+    {
+        "/storage/emulated/0/Download/Teralace".to_string()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        String::new()
+    }
+}
+
+fn default_download_mode() -> i32 {
+    2
+}
+
+fn default_max_connections() -> u32 {
+    #[cfg(target_os = "android")]
+    {
+        4
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        8
+    }
+}
+
+fn default_split_count() -> u32 {
+    default_max_connections()
+}
+
+fn default_min_split_size() -> String {
+    "1M".to_string()
+}
+
+fn default_user_agent() -> String {
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()
+}
+
+fn default_theme() -> String {
+    "system".to_string()
 }
 
 fn default_concurrent() -> u32 {
-    3
+    DEFAULT_MAX_CONCURRENT
 }
 
 fn default_true() -> bool {
@@ -59,50 +114,20 @@ pub fn default_api_endpoints() -> Vec<ApiEndpointConfig> {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "android")]
-            download_dir: "/storage/emulated/0/Download/Teralace".to_string(),
-            #[cfg(not(target_os = "android"))]
-            download_dir: "downloads".to_string(),
-            max_connections: 16,
-            split_count: 16,
-            min_split_size: "1M".to_string(),
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
-            auto_start_aria2: true,
-            theme: "system".to_string(),
+            download_dir: default_download_dir(),
+            download_mode: default_download_mode(),
+            max_connections: default_max_connections(),
+            split_count: default_split_count(),
+            min_split_size: default_min_split_size(),
+            user_agent: default_user_agent(),
+            theme: default_theme(),
             max_overall_download_limit_kb_per_sec: 0,
             max_download_limit_kb_per_sec: 0,
             api_endpoints: default_api_endpoints(),
             terabox_cookie: None,
-            max_concurrent: 3,
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
             preserve_folder_structure: true,
+            indexsubtitle_api_key: None,
         }
     }
-}
-
-impl AppSettings {
-    pub fn format_bandwidth(kb_per_sec: u64) -> String {
-        if kb_per_sec == 0 {
-            "Unlimited".to_string()
-        } else if kb_per_sec >= 1024 {
-            format!("{:.2} MB/s", kb_per_sec as f64 / 1024.0)
-        } else {
-            format!("{} KB/s", kb_per_sec)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DownloadHistoryItem {
-    pub id: String,
-    pub filename: String,
-    pub url: String,
-    pub size: u64,
-    pub status: String,
-    pub downloaded_at: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DownloadHistory {
-    pub items: Vec<DownloadHistoryItem>,
 }
