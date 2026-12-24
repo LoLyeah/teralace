@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadStatus {
     Active,
@@ -45,6 +45,9 @@ pub struct DownloadOptions {
     pub max_connections: Option<usize>,
     pub user_agent: Option<String>,
     pub headers: Option<Vec<(String, String)>>,
+    /// Deterministic key (e.g. queue item `fs_id`) enabling disk resume across restarts.
+    #[serde(default)]
+    pub resume_key: Option<String>,
 }
 
 impl Default for DownloadOptions {
@@ -53,8 +56,19 @@ impl Default for DownloadOptions {
             dir: None,
             out: None,
             max_connections: Some(8),
-            user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string()),
+            user_agent: Some(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
+            ),
             headers: None,
+            resume_key: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeMeta {
+    pub total_size: u64,
+    pub chunk_count: usize,
+    pub supports_range: bool,
+    pub final_path: String,
 }

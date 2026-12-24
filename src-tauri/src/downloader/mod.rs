@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod throttle;
 pub mod types;
 
 pub use engine::DownloadManager;
