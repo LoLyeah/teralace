@@ -327,11 +327,10 @@ impl LoadBalancer {
             format!("{:.1}%", (ep.success_count as f64 / total as f64) * 100.0)
         };
 
-        let avg_latency = if ep.success_count == 0 {
-            0
-        } else {
-            ep.total_latency_ms / ep.success_count
-        };
+        let avg_latency = ep
+            .total_latency_ms
+            .checked_div(ep.success_count)
+            .unwrap_or(0);
 
         let circuit_open = ep.is_circuit_open();
         EndpointHealthInfo {

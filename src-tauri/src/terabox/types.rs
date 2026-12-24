@@ -79,6 +79,7 @@ pub struct ShareListPageResult {
     pub uk: i64,
     pub sign: String,
     pub timestamp: i64,
+    #[allow(dead_code)]
     pub total: i64,
 }
 
@@ -118,11 +119,25 @@ pub struct EndpointHealthInfo {
 
 // ============ API Response Formats ============
 
-/// abdul97233 / ntmterabox style API response
+/// abdul97233 / ntmterabox / Teralace Cloudflare Worker compatible API response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbdulApiResponse {
     pub ok: Option<bool>,
     pub status: Option<String>,
+    #[serde(default, alias = "share_id", alias = "primaryid", deserialize_with = "deserialize_opt_i64")]
+    pub shareid: Option<i64>,
+    #[serde(default, alias = "share_uk", deserialize_with = "deserialize_opt_i64")]
+    pub uk: Option<i64>,
+    #[serde(default, alias = "share_sign")]
+    pub sign: Option<String>,
+    #[serde(default, alias = "ctime", deserialize_with = "deserialize_opt_i64")]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub surl: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
+    pub total: Option<i64>,
+    #[serde(default)]
+    pub has_more: Option<serde_json::Value>,
     pub files: Option<Vec<AbdulFileItem>>,
     pub message: Option<String>,
 }
@@ -140,6 +155,10 @@ pub struct AbdulFileItem {
     pub thumb: Option<String>,
     pub fs_id: Option<serde_json::Value>,
     pub is_dir: Option<serde_json::Value>,
+    #[serde(default)]
+    pub category: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
+    pub create_time: Option<i64>,
 }
 
 /// Legacy Trauso Worker Response
@@ -167,6 +186,7 @@ pub struct WorkerFileItem {
     pub create_time: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerDownloadResponse {
     pub ok: bool,
@@ -185,5 +205,55 @@ where
         serde_json::Value::String(s) => Ok(s),
         serde_json::Value::Number(n) => Ok(n.to_string()),
         _ => Err(serde::de::Error::custom("Expected string or number")),
+    }
+}
+
+pub fn deserialize_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abdul_response_preserves_share_metadata_as_numbers_and_strings() {
+        let json = r#"{
+            "ok": true,
+            "shareid": "123456",
+            "uk": 789012,
+            "sign": "abcDEF",
+            "timestamp": "1700000001",
+            "surl": "1XYZ",
+            "total": 2,
+            "has_more": true,
+            "files": [
+                {
+                    "fs_id": 42,
+                    "file_name": "demo.mp4",
+                    "size": "1024",
+                    "is_dir": false,
+                    "category": 1,
+                    "create_time": "1700000000"
+                }
+            ]
+        }"#;
+        let parsed: AbdulApiResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.shareid, Some(123456));
+        assert_eq!(parsed.uk, Some(789012));
+        assert_eq!(parsed.sign.as_deref(), Some("abcDEF"));
+        assert_eq!(parsed.timestamp, Some(1700000001));
+        assert_eq!(parsed.surl.as_deref(), Some("1XYZ"));
+        assert_eq!(parsed.total, Some(2));
+        let file = &parsed.files.unwrap()[0];
+        assert_eq!(file.create_time, Some(1700000000));
     }
 }

@@ -134,4 +134,36 @@ mod tests {
         assert_eq!(surl, "1DcGWQPuMVDgkXrFhP7AlcQ");
         assert!(url.contains("1DcGWQPuMVDgkXrFhP7AlcQ"));
     }
+
+    #[test]
+    fn test_normalize_query_surl_and_raw_token() {
+        let (url1, surl1) =
+            normalize_terabox_url("https://www.terabox.app/sharing/link?surl=DcGWQPuMVDgkXrFhP7AlcQ")
+                .unwrap();
+        assert_eq!(surl1, "1DcGWQPuMVDgkXrFhP7AlcQ");
+        assert_eq!(url1, "https://www.terabox.app/s/1DcGWQPuMVDgkXrFhP7AlcQ");
+
+        let (url2, surl2) = normalize_terabox_url("DcGWQPuMVDgkXrFhP7AlcQ").unwrap();
+        assert_eq!(surl2, "DcGWQPuMVDgkXrFhP7AlcQ");
+        assert_eq!(url2, "https://www.terabox.app/s/1DcGWQPuMVDgkXrFhP7AlcQ");
+
+        assert!(normalize_terabox_url("   ").is_none());
+        assert!(normalize_terabox_url("https://example.com/file").is_none());
+    }
+
+    #[test]
+    fn test_extract_url_path_param() {
+        assert_eq!(
+            extract_url_path_param("https://www.terabox.app/sharing/link?surl=1abc&path=%2FFolder%2FSub"),
+            Some("/Folder/Sub".to_string())
+        );
+        assert_eq!(
+            extract_url_path_param("https://www.terabox.app/sharing/link?surl=1abc&dir=/Videos"),
+            Some("/Videos".to_string())
+        );
+        assert_eq!(
+            extract_url_path_param("https://www.terabox.app/sharing/link?surl=1abc&path=/"),
+            None
+        );
+    }
 }
