@@ -86,29 +86,13 @@ fn default_true() -> bool {
 }
 
 pub fn default_api_endpoints() -> Vec<ApiEndpointConfig> {
-    vec![
-        ApiEndpointConfig {
-            id: "default-teralace".to_string(),
-            name: "Teralace Cloudflare Resolver".to_string(),
-            url: "https://teralace.secretrizqi.workers.dev/".to_string(),
-            token: None,
-            enabled: true,
-        },
-        ApiEndpointConfig {
-            id: "default-ntm".to_string(),
-            name: "NTM TeraBox API".to_string(),
-            url: "https://api-free.ntmterabox.me/".to_string(),
-            token: None,
-            enabled: true,
-        },
-        ApiEndpointConfig {
-            id: "default-fast".to_string(),
-            name: "Fast Tera API".to_string(),
-            url: "https://terabox-api.saiyanprojects.com/".to_string(),
-            token: None,
-            enabled: true,
-        },
-    ]
+    vec![ApiEndpointConfig {
+        id: "default-teralace".to_string(),
+        name: "Teralace Cloudflare Resolver".to_string(),
+        url: "https://teralace.secretrizqi.workers.dev/".to_string(),
+        token: None,
+        enabled: true,
+    }]
 }
 
 impl Default for AppSettings {

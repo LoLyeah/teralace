@@ -506,9 +506,13 @@ export function SettingsModal({
                           System Notifications
                         </span>
                         <span className="text-[10px] text-muted-foreground">
-                          {hasNotifPermission
-                            ? "Active • Background downloads enabled"
-                            : "Disabled • Background downloads may be stopped"}
+                          {isAndroid
+                            ? hasNotifPermission
+                              ? "Active • Background downloads enabled"
+                              : "Disabled • Background downloads may be stopped"
+                            : hasNotifPermission
+                            ? "Active • Download start, completion, and error alerts"
+                            : "Optional • Enable for download completion alerts"}
                         </span>
                       </div>
                     </div>

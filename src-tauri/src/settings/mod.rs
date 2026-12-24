@@ -112,6 +112,12 @@ fn settings_is_empty(opt: &Option<String>) -> bool {
 }
 
 fn ensure_default_endpoint(settings: &mut AppSettings) {
+    // Prune defunct legacy default third-party endpoints whose domains no longer resolve
+    settings.api_endpoints.retain(|ep| {
+        !(ep.id == "default-ntm" && ep.url.contains("api-free.ntmterabox.me"))
+            && !(ep.id == "default-fast" && ep.url.contains("terabox-api.saiyanprojects.com"))
+    });
+
     let default_endpoints = default_api_endpoints();
     if !settings.api_endpoints.iter().any(|ep| {
         ep.id == "default-teralace" || ep.url.contains("teralace.secretrizqi.workers.dev")
@@ -131,8 +137,41 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.max_concurrent, 2);
         assert!(s.preserve_folder_structure);
-        assert!(!s.api_endpoints.is_empty());
+        assert_eq!(s.api_endpoints.len(), 1);
         assert_eq!(s.api_endpoints[0].id, "default-teralace");
+    }
+
+    #[test]
+    fn ensure_default_endpoint_prunes_dead_defaults_and_keeps_custom() {
+        let mut s = AppSettings {
+            api_endpoints: vec![
+                ApiEndpointConfig {
+                    id: "default-ntm".to_string(),
+                    name: "NTM".to_string(),
+                    url: "https://api-free.ntmterabox.me/".to_string(),
+                    token: None,
+                    enabled: true,
+                },
+                ApiEndpointConfig {
+                    id: "default-fast".to_string(),
+                    name: "Fast".to_string(),
+                    url: "https://terabox-api.saiyanprojects.com/".to_string(),
+                    token: None,
+                    enabled: true,
+                },
+                ApiEndpointConfig {
+                    id: "custom-1".to_string(),
+                    name: "My Worker".to_string(),
+                    url: "https://my.workers.dev/".to_string(),
+                    token: None,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        ensure_default_endpoint(&mut s);
+        let ids: Vec<&str> = s.api_endpoints.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["default-teralace", "custom-1"]);
     }
 
     #[test]

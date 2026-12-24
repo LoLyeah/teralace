@@ -23,20 +23,6 @@ export const DEFAULT_ENDPOINTS: ApiEndpointConfig[] = [
     token: null,
     enabled: true,
   },
-  {
-    id: "default-ntm",
-    name: "NTM TeraBox API",
-    url: "https://api-free.ntmterabox.me/",
-    token: null,
-    enabled: true,
-  },
-  {
-    id: "default-fast",
-    name: "Fast Tera API",
-    url: "https://terabox-api.saiyanprojects.com/",
-    token: null,
-    enabled: true,
-  },
 ];
 
 export const DEFAULT_SETTINGS: AppSettings = {

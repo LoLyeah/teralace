@@ -142,7 +142,7 @@ export function QueuePanel({
         </div>
       </CardHeader>
 
-      {hasNotifPermission === false && !dismissedNotifBanner && (
+      {isAndroid && hasNotifPermission === false && !dismissedNotifBanner && (
         <div className="mx-3 sm:mx-4 mt-3 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200/90 flex items-start gap-3 text-xs animate-in fade-in slide-in-from-top-2 duration-200 shrink-0">
           <div className="p-1.5 rounded-lg bg-amber-500/20 text-amber-400 shrink-0 mt-0.5">
             <BellOff className="h-4 w-4" />
