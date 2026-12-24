@@ -2,6 +2,11 @@
 
 All notable changes to the **Teralace** project will be documented in this file.
 
+## [1.3.1] - 2026-12-24
+
+### 🐛 Bug Fixes
+* fix(ui,settings): hide Android notification banner on desktop and prune dead default endpoints ([40aef14](https://github.com/LoLyeah/teralace/commit/40aef1437fbef161695d62fa3ac457f2c97eb37b))
+
 ## [1.3.0] - 2026-12-24
 
 ### 🚀 Features & Improvements
